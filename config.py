@@ -803,10 +803,12 @@ class ConfigManager:
 
     def sync_vr_ledger(self, ticker, date_str, execs):
         """지정일(EST, YYYY-MM-DD) KIS 체결내역을 VR 원장에 1회만 반영(멱등).
-        같은 date_str로 이미 동기화됐으면 스킵하고 0을 반환."""
+        last_synced 이하(이미 동기화된 날 또는 그 이전) 날짜면 스킵하고 0을 반환.
+        🚨 execs는 '조회 성공' 결과만 넘길 것 — 조회 실패를 빈 리스트로 넘기면 그날이
+        동기화 완료로 기록되어 체결분이 영구 누락된다(호출부에서 strict 조회 후 None 체크)."""
         d = self._load_json(self.FILES["VR_LEDGER"], {})
         entry = d.get(ticker, {"records": [], "last_synced": ""})
-        if entry.get("last_synced") == date_str:
+        if entry.get("last_synced") and date_str <= entry["last_synced"]:
             return 0
         added = 0
         for ex in (execs or []):
@@ -839,6 +841,22 @@ class ConfigManager:
         net_trade = total_buy - total_sell
         pool_current = pool_initial + deposits - net_trade + dividends
         return round(pool_current, 2), round(total_buy, 2), round(total_sell, 2), round(net_trade, 2)
+
+    def get_vr_available_cash(self, cash):
+        """VR 매수에 쓸 수 있는 실제 현금 = 계좌 주문가능현금 - 다른 전략(V14 등) 잔여 시드 합계.
+        주문가능현금은 계좌 전체에 하나뿐이라, VR(04:03 ET)이 먼저 매수 주문으로 현금을 묶으면
+        V14(04:05 ET) 주문이 잔고 부족으로 거절될 수 있다. V14가 앞으로 쓸 잔여 시드를 미리
+        빼서 VR이 그 몫을 침범하지 않게 한다.
+        반환: (vr_cash, reserved_for_others)"""
+        vr_tickers = set(self.get_vr_tickers())
+        reserved = 0.0
+        for t in self.get_active_tickers():
+            if t in vr_tickers:
+                continue
+            _, _, rem_cash = self.calculate_v14_state(t)
+            reserved += rem_cash
+        vr_cash = max(0.0, float(cash or 0.0) - reserved)
+        return round(vr_cash, 2), round(reserved, 2)
 
     def get_vr_investment_summary(self, ticker, current_value):
         """VR5 '누적 정리' 리포트용 요약 계산 (2주마다 자동 발송).

@@ -984,12 +984,17 @@ class TelegramCallbacks:
                         )
                         return
 
-                    _, holdings = await asyncio.to_thread(self.broker.get_account_balance)
+                    cash, holdings = await asyncio.to_thread(self.broker.get_account_balance)
                     h = (holdings or {}).get(ticker) or {}
                     qty = int(float(h.get('qty', 0)))
 
-                    _, total_buy, _, _ = self.cfg.get_vr_pool_state(ticker)
-                    ladder = vr_engine.get_ladder_orders(ticker, curr_p, qty, vr_cfg, total_buy=total_buy)
+                    # 주기 단위 Pool 사용한도 + 실제 주문가능현금 기준 매수 예산 (스케줄러와 동일 로직)
+                    pool_live, _, _, _ = self.cfg.get_vr_pool_state(ticker)
+                    vr_cash, _ = self.cfg.get_vr_available_cash(cash)
+                    budget_info = vr_engine.calc_cycle_buy_budget(
+                        vr_cfg, self.cfg.get_vr_ledger(ticker).get('records', []), pool_live, cash=vr_cash
+                    )
+                    ladder = vr_engine.get_ladder_orders(ticker, curr_p, qty, vr_cfg, buy_budget=budget_info['budget'])
                     orders = ladder.get('orders', [])
                     result_msg = (
                         f"🔍 <b>[VR5] {ticker} 밴드 체크 결과</b>\n"

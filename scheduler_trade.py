@@ -1065,6 +1065,49 @@ async def scheduled_after_market_lottery(context):
 # ==========================================================
 # 6. 📊 VR5 밸류리밸런싱 일일 체크 (TARGET_HOUR:03 KST, 무매4 주문 2분 전)
 # ==========================================================
+VR_LEDGER_MAX_BACKFILL_SESSIONS = 20  # 1회 실행당 소급 동기화 최대 거래일 수 (타임아웃 방어)
+
+def _sync_vr_ledger_backfill(cfg, broker, ticker):
+    """VR 원장을 직전 완료 거래일까지 빠짐없이 동기화한다 (동기 함수 — to_thread로 호출).
+
+    - last_synced 다음 거래일부터 직전 완료 거래일까지 하루씩 순서대로 조회·반영한다.
+      봇이 꺼져 있던 날(맥 슬립 등)의 체결분도 다음 실행 때 소급된다.
+    - 원장 최초 동기화(last_synced 없음)는 직전 거래일 하루만 반영한다(VR 시작 이전 체결 배제).
+    - KIS 조회 실패 시 그날에서 멈추고 last_synced를 전진시키지 않는다 → 다음 실행 때 재시도.
+
+    Returns: (ok: bool, synced_dates: list[str], failed_date: str|None)
+    """
+    est = pytz.timezone('US/Eastern')
+    now_est = datetime.datetime.now(est)
+    end_date = (now_est - datetime.timedelta(days=1)).date()
+    last_synced = cfg.get_vr_ledger(ticker).get('last_synced', '')
+
+    if last_synced:
+        start_date = datetime.date.fromisoformat(last_synced) + datetime.timedelta(days=1)
+    else:
+        start_date = (now_est - datetime.timedelta(days=10)).date()
+    if start_date > end_date:
+        return True, [], None
+
+    nyse = mcal.get_calendar('NYSE')
+    sessions = [d.strftime('%Y-%m-%d') for d in nyse.schedule(start_date=start_date, end_date=end_date).index]
+    if not last_synced:
+        sessions = sessions[-1:]
+
+    synced = []
+    for iso_str in sessions[:VR_LEDGER_MAX_BACKFILL_SESSIONS]:
+        kis_str = iso_str.replace('-', '')
+        execs = broker.get_execution_history(ticker, kis_str, kis_str, strict=True)
+        if execs is None:
+            return False, synced, iso_str
+        cfg.sync_vr_ledger(ticker, iso_str, execs)
+        synced.append(iso_str)
+
+    if len(sessions) > VR_LEDGER_MAX_BACKFILL_SESSIONS:
+        # 남은 거래일은 다음 실행 때 이어서 동기화 — 이번 실행은 미완료로 취급
+        return False, synced, sessions[VR_LEDGER_MAX_BACKFILL_SESSIONS]
+    return True, synced, None
+
 async def scheduled_vr_check(context):
     """VR5 밸류리밸런싱 밴드 체크 및 당일 지정가 자동 재장전 (KIS 무GTC 대체)"""
     if not is_market_open():
@@ -1103,23 +1146,19 @@ async def scheduled_vr_check(context):
                 h = safe_holdings.get(ticker) or {}
                 qty = int(float(h.get('qty', 0)))
 
-                # 🚨 [Pool 잔액 역산] 직전 완료된 NYSE 세션의 KIS 체결내역을 VR 원장에 동기화.
-                # Pool_current = 처음pool(불변 기준점) - (총매수금액-총매도금액) + 배당금
+                # 🚨 [Pool 잔액 역산] 직전 완료 거래일까지의 KIS 체결내역을 VR 원장에 빠짐없이 동기화.
+                # Pool_current = 처음pool(불변 기준점) + 누적적립금 - (총매수금액-총매도금액) + 배당금
                 # LOC/LIMIT 당일 주문 특성상 오늘 체결분은 아직 조회 불가하므로, 여기서
                 # 동기화되는 건 "어제까지" 확정 체결분 — V14 아침 동기화와 동일한 시차 구조.
-                est = pytz.timezone('US/Eastern')
-                now_est = datetime.datetime.now(est)
-                nyse = mcal.get_calendar('NYSE')
-                prev_schedule = nyse.schedule(
-                    start_date=(now_est - datetime.timedelta(days=10)).date(),
-                    end_date=(now_est - datetime.timedelta(days=1)).date()
-                )
-                if not prev_schedule.empty:
-                    last_session = prev_schedule.index[-1]
-                    sync_kis_str = last_session.strftime('%Y%m%d')
-                    sync_iso_str = last_session.strftime('%Y-%m-%d')
-                    execs = await asyncio.to_thread(broker.get_execution_history, ticker, sync_kis_str, sync_kis_str)
-                    cfg.sync_vr_ledger(ticker, sync_iso_str, execs or [])
+                ledger_ok, _, failed_date = await asyncio.to_thread(_sync_vr_ledger_backfill, cfg, broker, ticker)
+                ledger_warn_note = ""
+                if not ledger_ok:
+                    # Pool 원장이 불완전하면 Pool/예산이 과대평가될 수 있으므로 오늘은 매수와
+                    # V 업데이트를 보류하고(매도 사다리만 전송), 다음 실행 때 재시도한다.
+                    ledger_warn_note = (
+                        f"\n\n⚠️ <b>체결내역 동기화 미완료</b> ({failed_date}부터 미반영)\n"
+                        f"▫️ Pool 원장이 불완전하여 오늘은 <b>매수·V 업데이트를 보류</b>하고 매도만 진행합니다. 다음 실행 때 자동 재시도."
+                    )
 
                 pool_current, total_buy, total_sell, net_trade = cfg.get_vr_pool_state(ticker)
                 if vr_cfg.get('pool_initial', 0) > 0:
@@ -1141,7 +1180,7 @@ async def scheduled_vr_check(context):
 
                 # V 업데이트 주기 도래 시 자동 반영 — 사다리 계산 전에 최신 V로 먼저 갱신
                 v_update_note = ""
-                if vr_engine.should_update_v(vr_cfg):
+                if ledger_ok and vr_engine.should_update_v(vr_cfg):
                     old_v = float(vr_cfg.get('v_value', 0.0))
                     weeks_since = vr_engine.weeks_since_v_update(vr_cfg)
                     regular_deposit = float(vr_cfg.get('deposit', 0.0))
@@ -1160,6 +1199,11 @@ async def scheduled_vr_check(context):
                     deposits_total = float(vr_cfg.get('invested_deposits', 0.0))
                     # 적립금이 Pool 재원으로 새로 합산됐으므로 최신 상태로 재계산 — 이후 msg의 "Pool 잔액" 헤더가 이 값과 일치해야 함
                     pool_current, _, _, _ = cfg.get_vr_pool_state(ticker)
+                    # 새 주기 시작: Pool 사용한도의 기준(주기 시작일/시작 Pool)을 박제.
+                    # 원장 레코드 날짜와 같은 ET 기준 — 오늘 세션 체결분부터 새 주기 사용량으로 집계된다.
+                    vr_cfg['cycle_start_date'] = datetime.datetime.now(pytz.timezone('US/Eastern')).date().isoformat()
+                    vr_cfg['cycle_start_pool'] = pool_current
+                    cfg.set_vr_config(ticker, vr_cfg)
                     v_update_note = (
                         f"\n\n⏰ <b>V 자동 업데이트 완료!</b>\n"
                         f"▫️ ${old_v:,.0f} → <b>${new_v:,.0f}</b> ({weeks_since}주 경과, 정기적립 ${regular_deposit:,.0f} 반영)\n"
@@ -1171,7 +1215,17 @@ async def scheduled_vr_check(context):
                     summary = cfg.get_vr_investment_summary(ticker, current_value)
                     v_update_note += "\n\n" + TelegramView().format_vr_investment_summary(ticker, summary)
 
-                ladder = vr_engine.get_ladder_orders(ticker, curr_p, qty, vr_cfg, total_buy=total_buy)
+                # 🚨 [주기 단위 Pool 사용한도] 이번 주기(V 업데이트 간격) 동안 주기 시작 Pool의
+                # 75%(적립)/50%(무적립)까지만 매수 — 남은 한도·Pool·실제 주문가능현금 중 최소값이
+                # 오늘 매수 사다리의 총액 상한이 된다. 원장 동기화 실패 시 매수 예산 0.
+                # 현금 상한은 계좌 주문가능현금에서 V14 등 다른 전략의 잔여 시드를 뺀 값.
+                vr_cash, reserved_cash = cfg.get_vr_available_cash(cash)
+                budget_info = vr_engine.calc_cycle_buy_budget(
+                    vr_cfg, cfg.get_vr_ledger(ticker).get('records', []), pool_current, cash=vr_cash
+                )
+                buy_budget = budget_info['budget'] if ledger_ok else 0.0
+
+                ladder = vr_engine.get_ladder_orders(ticker, curr_p, qty, vr_cfg, buy_budget=buy_budget)
                 orders = ladder.get('orders', [])
                 v = ladder.get('v', 0)
                 low = ladder.get('low', 0)
@@ -1179,16 +1233,17 @@ async def scheduled_vr_check(context):
                 portfolio = ladder.get('portfolio', 0)
 
                 buy_cap_note = ""
-                if ladder.get('buy_cap_reached'):
-                    cap_base_disp = ladder.get('buy_cap_base', 0.0)
-                    cap_ratio_disp = ladder.get('buy_cap_ratio', 0.0)
-                    cap_amt = cap_base_disp * cap_ratio_disp
+                if ledger_ok and (ladder.get('buy_cap_reached') or ladder.get('buy_truncated')):
                     deposit_disp = float(vr_cfg.get('deposit', 0.0))
-                    deposit_label = f"정기적립 ${deposit_disp:,.0f} 반영" if deposit_disp > 0 else "정기적립 없음"
+                    deposit_label = f"정기적립 ${deposit_disp:,.0f}" if deposit_disp > 0 else "정기적립 없음"
+                    title = "매수 예산 소진 — 매수 중단" if ladder.get('buy_cap_reached') else "매수 사다리 예산 한도로 축소"
                     buy_cap_note = (
-                        f"\n\n🚫 <b>Pool {cap_ratio_disp*100:.0f}% 매수 상한 도달!</b> ({deposit_label})\n"
-                        f"▫️ 누적 매수 ${total_buy:,.0f} ≥ 누적 Pool 재원 ${cap_base_disp:,.0f} × {cap_ratio_disp*100:.0f}% (${cap_amt:,.0f})\n"
-                        f"▫️ 매수 사다리를 전면 중단하고 매도만 진행합니다."
+                        f"\n\n🚫 <b>{title}</b>\n"
+                        f"▫️ 주기 한도: 시작 Pool ${budget_info['cycle_start_pool']:,.0f} × {budget_info['cap_ratio']*100:.0f}% "
+                        f"= ${budget_info['cap_amt']:,.0f} ({deposit_label}, {budget_info['cycle_start_date']}~)\n"
+                        f"▫️ 이번 주기 사용 ${budget_info['cycle_used']:,.0f} → 잔여 ${budget_info['remaining_cap']:,.0f}\n"
+                        f"▫️ 오늘 매수 예산 ${buy_budget:,.0f} (잔여한도·Pool·VR가용현금 중 최소)\n"
+                        f"▫️ VR가용현금 ${vr_cash:,.0f} = 주문가능현금 ${float(cash or 0):,.0f} − 타전략 잔여시드 ${reserved_cash:,.0f}"
                     )
 
                 msg = (
@@ -1199,6 +1254,7 @@ async def scheduled_vr_check(context):
                     f"▫️ Pool 잔액: <b>${pool_current:,.2f}</b>"
                     + g_update_note
                     + v_update_note
+                    + ledger_warn_note
                     + buy_cap_note
                 )
 
@@ -1233,9 +1289,9 @@ async def scheduled_vr_check(context):
                         + "\n".join(lines)
                     )
                     await context.bot.send_message(chat_id=chat_id, text=report, parse_mode='HTML')
-                elif v_update_note or g_update_note or ladder.get('buy_cap_reached'):
+                elif v_update_note or g_update_note or ledger_warn_note or ladder.get('buy_cap_reached'):
                     # 사다리 없음(범위 밖/보유 0 등) 알림은 생략하되, V/G 자동 업데이트가 있었거나
-                    # Pool 70% 매수 상한에 걸려 매수가 전면 중단된 상태면 결과를 발송해 가시성 확보
+                    # 원장 동기화 실패/매수 예산 소진으로 매수가 중단된 상태면 결과를 발송해 가시성 확보
                     await context.bot.send_message(chat_id=chat_id, text=msg, parse_mode='HTML')
 
     try:

@@ -35,13 +35,59 @@ class VRStrategy:
             sell_lot = max(0.0, (current_qty - target_prev_qty) / rungs)
         return max(1, round(max(buy_lot, sell_lot)))
 
-    # NEW: 누적 매수금액이 처음 Pool(pool_initial)의 일정 비율에 도달하면 매수 사다리 생성을
-    # 전면 중단한다. 정기 적립금이 있으면(Pool이 주기적으로 보충되므로) 75%까지 허용하고,
+    # NEW: 라오어 원전 Pool 사용한도 — "한 주기(V 업데이트 간격) 동안, 그 주기 시작 시점 Pool의
+    # 일정 비율까지만 매수에 사용". 정기 적립금이 있으면(Pool이 주기적으로 보충되므로) 75%,
     # 적립금이 없으면(Pool이 더 이상 안 채워지므로) 50%로 더 보수적으로 제한한다.
     POOL_BUY_CAP_RATIO_WITH_DEPOSIT = 0.75
     POOL_BUY_CAP_RATIO_NO_DEPOSIT = 0.50
 
-    def get_ladder_orders(self, ticker, current_price, current_qty, vr_cfg, range_pct=15.0, max_orders_per_side=20, total_buy=None):
+    def calc_cycle_buy_budget(self, vr_cfg, ledger_records, pool_current, cash=None):
+        """이번 주기 남은 매수 예산 계산 (주기 단위 Pool 사용한도 + 실잔고 캡).
+
+        - 주기 시작일(cycle_start_date) 이후 체결분만 '이번 주기 사용량'으로 집계한다.
+          사용량 = max(0, 주기 내 매수금액 - 주기 내 매도금액) — 같은 주기 안에서 매도로
+          Pool이 회수되면 그만큼 다시 매수 여력이 생긴다.
+        - 주기 시작 Pool(cycle_start_pool)은 V 업데이트 시점에 박제된다. 이 필드 도입 이전
+          설정(미박제)은 현재 Pool + 이번 주기 순매수로 주기 시작 Pool을 역산한다.
+        - 최종 예산 = min(주기 한도 잔여, 현재 Pool 잔액, 실제 주문가능현금(cash))
+
+        Returns:
+            dict: cycle_start_date, cycle_start_pool, cap_ratio, cap_amt, cycle_used,
+                  remaining_cap, budget
+        """
+        cycle_start_date = vr_cfg.get('cycle_start_date') or vr_cfg.get('last_v_update') or ''
+        cycle_records = [r for r in (ledger_records or []) if r.get('date', '') >= cycle_start_date]
+        cycle_buy = sum(r['qty'] * r['price'] for r in cycle_records if r['side'] == 'BUY')
+        cycle_sell = sum(r['qty'] * r['price'] for r in cycle_records if r['side'] == 'SELL')
+        cycle_net = cycle_buy - cycle_sell
+
+        stored_start_pool = vr_cfg.get('cycle_start_pool')
+        if stored_start_pool is not None:
+            cycle_start_pool = float(stored_start_pool)
+        else:
+            cycle_start_pool = float(pool_current) + cycle_net
+
+        has_deposit = float(vr_cfg.get('deposit', 0.0)) > 0
+        cap_ratio = self.POOL_BUY_CAP_RATIO_WITH_DEPOSIT if has_deposit else self.POOL_BUY_CAP_RATIO_NO_DEPOSIT
+        cap_amt = max(0.0, cycle_start_pool) * cap_ratio
+        cycle_used = max(0.0, cycle_net)
+        remaining_cap = max(0.0, cap_amt - cycle_used)
+
+        budget = min(remaining_cap, max(0.0, float(pool_current)))
+        if cash is not None:
+            budget = min(budget, max(0.0, float(cash)))
+
+        return {
+            'cycle_start_date': cycle_start_date,
+            'cycle_start_pool': round(cycle_start_pool, 2),
+            'cap_ratio': cap_ratio,
+            'cap_amt': round(cap_amt, 2),
+            'cycle_used': round(cycle_used, 2),
+            'remaining_cap': round(remaining_cap, 2),
+            'budget': round(budget, 2),
+        }
+
+    def get_ladder_orders(self, ticker, current_price, current_qty, vr_cfg, range_pct=15.0, max_orders_per_side=20, buy_budget=None):
         """
         라오어 VR 원전 방식: 밴드 경계 터치 가격에 lot 단위 사다리 주문 생성
         - m번째 매수가 = V×(1-밴드) / (보유수량+(m-1)×lot)  → lot주 살 때마다 다음 매수가 하락
@@ -49,19 +95,20 @@ class VRStrategy:
         - lot(주문 묶음 단위)은 포트폴리오 규모에 비례해 자동 산출됨(_calc_lot_size) —
           계좌가 작으면 1주씩, 커지면 여러 주씩 묶여서 나간다.
         - 현재가 ±range_pct% 범위 내의 주문만 반환 (당일 유효 주문이므로 하루 변동폭만 커버)
-        - 🚨 [Pool 매수 상한] total_buy(누적 매수금액)가 누적 Pool 재원(pool_initial + 누적
-          적립금 + 배당)의 일정 비율(정기 적립금 有 75% / 無 50%)에 도달하면 매수 사다리를
-          생성하지 않는다(매도 사다리는 그대로 유지). 사다리 자체가 V/밴드 수학으로만 계산되어
-          Pool 잔액을 전혀 참조하지 않다 보니, Pool이 거의 소진된 상태에서도 평소와 같은
-          크기의 매수 주문이 깔려 Pool을 초과 소진하는 문제를 막는다. cap 기준을 처음 Pool에만
-          고정하지 않고 적립금이 쌓일수록 같이 늘어나게 하여 "적립금 有 75%" 취지를 유지한다.
+        - 🚨 [당일 매수 예산] buy_budget(calc_cycle_buy_budget의 budget)이 주어지면 높은 매수가
+          (먼저 체결될 칸)부터 금액을 누적해, 예산을 넘는 칸은 수량을 줄이거나 잘라낸다.
+          예산이 첫 칸조차 못 사는 수준이면 매수 사다리는 비고 매도 사다리만 나간다.
+          None이면 예산 제한 없음.
 
         Returns:
             dict with keys: orders(list of {side, qty, price}), v, low, high,
-                            range_low, range_high, portfolio, lot_size, reason
+                            range_low, range_high, portfolio, lot_size, reason,
+                            buy_budget, buy_amount, buy_truncated, buy_cap_reached
         """
         base = {'orders': [], 'v': 0.0, 'low': 0.0, 'high': 0.0,
-                'range_low': 0.0, 'range_high': 0.0, 'portfolio': 0.0, 'lot_size': 1}
+                'range_low': 0.0, 'range_high': 0.0, 'portfolio': 0.0, 'lot_size': 1,
+                'buy_budget': buy_budget, 'buy_amount': 0.0,
+                'buy_truncated': False, 'buy_cap_reached': False}
 
         if not vr_cfg.get('enabled'):
             return {**base, 'reason': 'VR 비활성화'}
@@ -73,19 +120,6 @@ class VRStrategy:
         if current_qty <= 0:
             return {**base, 'reason': '보유수량 0 — 초기 매수 후 사다리 생성 가능'}
 
-        # 🚨 [BUGFIX] cap 기준을 처음 Pool(pool_initial)에 고정하면, 적립금이 쌓여도 cap이
-        # 영원히 그대로라 "적립금 있으면 75% 허용" 취지가 무의미해진다. Pool 자체가
-        # pool_initial + 누적적립금 + 배당으로 역산되는 것과 동일한 기준으로, cap도 그 누적
-        # 재원(pool_base) 대비 비율로 계산해야 적립금이 쌓일수록 cap도 같이 늘어난다.
-        pool_initial = float(vr_cfg.get('pool_initial', 0.0))
-        pool_base = pool_initial + float(vr_cfg.get('invested_deposits', 0.0)) + float(vr_cfg.get('dividends', 0.0))
-        has_deposit = float(vr_cfg.get('deposit', 0.0)) > 0
-        buy_cap_ratio = self.POOL_BUY_CAP_RATIO_WITH_DEPOSIT if has_deposit else self.POOL_BUY_CAP_RATIO_NO_DEPOSIT
-        buy_cap_reached = (
-            total_buy is not None and pool_base > 0
-            and float(total_buy) >= pool_base * buy_cap_ratio
-        )
-
         band_pct = float(vr_cfg.get('band_pct', 15)) / 100.0
         low = v * (1 - band_pct)
         high = v * (1 + band_pct)
@@ -96,17 +130,39 @@ class VRStrategy:
 
         orders = []
         # 매수 사다리 (m이 커질수록 가격 하락). prev_qty = 이 칸 매수 "전" 보유수량 기준가.
-        if not buy_cap_reached:
-            for m in range(1, max_orders_per_side + 1):
-                prev_qty = current_qty + (m - 1) * lot_size
-                if prev_qty <= 0:
-                    break
-                price = round(low / prev_qty, 2)
-                if price < range_low:
-                    break
-                if price > range_high:
-                    continue  # 이미 하한 이탈 상태의 캐치업 물량 중 범위 초과분 제외
-                orders.append({'side': 'BUY', 'qty': lot_size, 'price': price})
+        buy_candidates = []
+        for m in range(1, max_orders_per_side + 1):
+            prev_qty = current_qty + (m - 1) * lot_size
+            if prev_qty <= 0:
+                break
+            price = round(low / prev_qty, 2)
+            if price < range_low:
+                break
+            if price > range_high:
+                continue  # 이미 하한 이탈 상태의 캐치업 물량 중 범위 초과분 제외
+            buy_candidates.append({'side': 'BUY', 'qty': lot_size, 'price': price})
+
+        # 당일 매수 예산 적용: 높은 가격(먼저 체결)부터 누적, 예산 초과 칸은 축소/절단
+        buy_amount = 0.0
+        buy_truncated = False
+        for o in buy_candidates:
+            if buy_budget is None:
+                orders.append(o)
+                buy_amount += o['qty'] * o['price']
+                continue
+            remaining = float(buy_budget) - buy_amount
+            affordable = int(math.floor(remaining / o['price'] + 1e-9)) if o['price'] > 0 else 0
+            if affordable <= 0:
+                buy_truncated = True
+                break
+            if affordable < o['qty']:
+                o = {**o, 'qty': affordable}
+                buy_truncated = True
+            orders.append(o)
+            buy_amount += o['qty'] * o['price']
+            if buy_truncated:
+                break
+        buy_cap_reached = bool(buy_candidates) and not any(o['side'] == 'BUY' for o in orders)
 
         # 매도 사다리 (m이 커질수록 가격 상승). prev_qty = 이 칸 매도 "전" 보유수량 기준가.
         # 누적 매도량이 보유수량을 넘지 않도록 마지막 칸은 잔량만큼만 매도.
@@ -124,7 +180,9 @@ class VRStrategy:
 
         reason = f'사다리 {len(orders)}건 × {lot_size}주 (현재가 ±{range_pct:.0f}% 범위)'
         if buy_cap_reached:
-            reason = f'🚫 Pool {buy_cap_ratio*100:.0f}% 매수 상한 도달 — 매수 중단, 매도만 진행 | {reason}'
+            reason = f'🚫 매수 예산 소진(${float(buy_budget):,.0f}) — 매수 중단, 매도만 진행 | {reason}'
+        elif buy_truncated:
+            reason = f'✂️ 매수 예산 ${float(buy_budget):,.0f} 한도로 매수 사다리 축소 | {reason}'
 
         return {
             **base,
@@ -136,9 +194,9 @@ class VRStrategy:
             'range_high': round(range_high, 2),
             'portfolio': round(current_qty * current_price, 2),
             'lot_size': lot_size,
+            'buy_amount': round(buy_amount, 2),
+            'buy_truncated': buy_truncated,
             'buy_cap_reached': buy_cap_reached,
-            'buy_cap_ratio': buy_cap_ratio,
-            'buy_cap_base': pool_base,
             'reason': reason,
         }
 

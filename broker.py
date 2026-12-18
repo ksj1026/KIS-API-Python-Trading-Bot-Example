@@ -660,7 +660,9 @@ class KoreaInvestmentBroker:
         }
         self._call_api("TTTT1004U", "/uapi/overseas-stock/v1/trading/order-rvsecncl", "POST", body=body)
 
-    def get_execution_history(self, ticker, start_date, end_date):
+    def get_execution_history(self, ticker, start_date, end_date, strict=False):
+        # strict=True: 조회 실패(rt_cd!='0'/통신 실패) 시 None 반환 — "체결 0건"과 "조회 실패"를
+        # 구분해야 하는 호출부(VR 원장 동기화)용. 기본값(False)은 기존과 동일하게 빈 리스트/부분 결과 반환.
         excg_cd = self._get_exchange_code(ticker, target_api="ORDER")
         valid_execs = []
         odno_map = {}
@@ -737,6 +739,12 @@ class KoreaInvestmentBroker:
                     continue
                 else: break
             else:
+                if strict:
+                    # "조회할 내용/자료가 없습니다" 류 응답은 실패가 아니라 체결 0건으로 취급
+                    msg1 = (resp_json or {}).get('msg1', '') if isinstance(resp_json, dict) else ''
+                    if '조회할' in msg1 and '없습니다' in msg1:
+                        break
+                    return None
                 break
 
         for key, data in odno_map.items():
