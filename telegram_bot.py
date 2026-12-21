@@ -35,10 +35,11 @@ import pandas_market_calendars as mcal
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler, MessageHandler, filters
 
-from telegram_view import TelegramView 
+from telegram_view import TelegramView
 from telegram_sync_engine import TelegramSyncEngine
 from telegram_states import TelegramStates
 from telegram_callbacks import TelegramCallbacks
+from scheduler_core import get_budget_allocation
 
 class TelegramController:
     def __init__(self, config, broker, strategy, tx_lock=None, queue_ledger=None, strategy_rev=None):
@@ -102,26 +103,14 @@ class TelegramController:
             return "CLOSE", "⛔ 장마감"
 
     def _calculate_budget_allocation(self, cash, tickers):
-        sorted_tickers = sorted(tickers, key=lambda x: 0 if x == "SOXL" else (1 if x == "TQQQ" else 2))
-        allocated = {}
-        rem_cash = cash
-        
-        for tx in sorted_tickers:
-            rev_state = self.cfg.get_reverse_state(tx)
-            is_rev = rev_state.get("is_active", False)
-            
-            if is_rev:
-                allocated[tx] = 0.0 
-            else:
-                split = self.cfg.get_split_count(tx)
-                portion = self.cfg.get_seed(tx) / split if split > 0 else 0
-                if rem_cash >= portion:
-                    allocated[tx] = portion
-                    rem_cash -= portion
-                else: 
-                    allocated[tx] = 0
-                    
-        return sorted_tickers, allocated
+        # 🚨 [BUGFIX] 과거엔 리버스 모드 티커의 가용 현금을 무조건 0으로 고정하는
+        # 별도의(틀린) 구현을 썼다. 그 결과 /sync 미리보기와 수동 "주문 실행" 버튼은
+        # 항상 real_available_cash=0으로 계산되어, 실제 Pool(escrow) 잔액과 무관하게
+        # "한 주도 못 산다" 판정(긴급수혈 MOC 매도)이 매번 잘못 발동했다. 실제 자동
+        # 매매(scheduled_regular_trade)는 처음부터 escrow 기반의 올바른
+        # scheduler_core.get_budget_allocation()을 썼으므로, 미리보기/수동실행도
+        # 동일한 함수를 쓰도록 통일하여 두 경로의 계산이 항상 일치하게 한다.
+        return get_budget_allocation(cash, tickers, self.cfg)
 
     def setup_handlers(self, application):
         application.add_handler(CommandHandler("start", self.cmd_start))
