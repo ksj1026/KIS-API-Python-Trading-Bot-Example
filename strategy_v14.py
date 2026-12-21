@@ -218,7 +218,9 @@ class V14Strategy:
                 rev_day = 1
 
                 current_return = (current_price - avg_price) / avg_price * 100.0 if avg_price > 0 else 0.0
-                default_exit = -15.0 if ticker == "TQQQ" else -20.0
+                # 탈출 기준: 진입 때 이미 −목표수익률보다 나으면 본전(0), 아니면 −목표수익률
+                # (config.reverse_exit_check가 매일 일일 초기화 때 판정)
+                default_exit = -target_pct_val
 
                 if current_return >= default_exit:
                     exit_target = 0.0

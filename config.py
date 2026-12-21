@@ -37,6 +37,18 @@ try:
 except ImportError:
     VERSION_HISTORY = ["V14.x [-] 버전 기록 파일(version_history.py)을 찾을 수 없습니다."]
 
+def reverse_exit_check(exit_target, target_pct, curr_price, avg_price):
+    """리버스 탈출 판정 (매일 일일 초기화 때 1회).
+    기준 수익률: 진입 때 이미 −목표수익률보다 나았으면(exit_target 0) 본전 0%, 아니면 −목표수익률.
+    현재 수익률(현재가 vs 증권사 평단)이 기준 이상이면 탈출.
+    반환: (탈출 여부, 현재 수익률 %, 기준 %)"""
+    level = 0.0 if float(exit_target or 0.0) >= 0 else -abs(float(target_pct))
+    if curr_price <= 0 or avg_price <= 0:
+        return False, 0.0, level
+    curr_ret = (curr_price - avg_price) / avg_price * 100.0
+    return curr_ret >= level, curr_ret, level
+
+
 class ConfigManager:
     def __init__(self):
         self.FILES = {
@@ -484,6 +496,19 @@ class ConfigManager:
         d = self._load_json(self.FILES["REVERSE_CFG"], {})
         d[ticker] = {"is_active": is_active, "day_count": day_count, "exit_target": exit_target, "last_update_date": last_update_date}
         self._save_json(self.FILES["REVERSE_CFG"], d)
+
+    def exit_reverse(self, ticker):
+        """리버스 탈출: 상태·에스크로를 지우고 장부의 리버스 표시를 뗀다 (다시 일반 V14로 계산)."""
+        self.set_reverse_state(ticker, False, 0, 0.0)
+        self.clear_escrow_cash(ticker)
+        ledger_data = self.get_ledger()
+        changed = False
+        for lr in ledger_data:
+            if lr.get('ticker') == ticker and lr.get('is_reverse', False):
+                lr['is_reverse'] = False
+                changed = True
+        if changed:
+            self._save_json(self.FILES["LEDGER"], ledger_data)
 
     def update_reverse_day_if_needed(self, ticker):
         pass

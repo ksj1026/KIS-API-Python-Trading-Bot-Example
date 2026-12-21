@@ -21,6 +21,7 @@ import asyncio
 import glob
 import random
 import pandas_market_calendars as mcal
+from config import reverse_exit_check
 
 def is_dst_active():
     est = pytz.timezone('US/Eastern')
@@ -160,9 +161,9 @@ async def scheduled_token_check(context):
 # ==========================================================
 # 🔓 일일 시스템 초기화 (매매 잠금 해제 & 리버스 일수 증가)
 # 🚨 [2026-11-10 제거] 리버스 모드 절대 하드스탑(TQQQ -15% / SOXL -20%) 확정 탈출 엔진을
-# 사용자 요청으로 영구 삭제함. 이 하드스탑은 라오어 원전 무한매수법 4.0에는 없는 기능으로,
-# V25.02에서 커뮤니티 제보(✨언제나미생님)를 반영해 추가된 것이었음. 원전 철학대로 리버스
-# 진입 후에는 손실 폭과 무관하게 5일선/평단가 기준 되사오기를 계속 진행한다.
+# 사용자 요청으로 영구 삭제함.
+# [2026-12-21 추가] 회복 탈출: 현재 수익률이 −목표수익률(진입 때 이미 그보다 나았으면 본전 0%)
+# 이상으로 회복하면 리버스를 끝내고 일반 V14로 돌아간다 (config.reverse_exit_check).
 # ==========================================================
 
 async def scheduled_force_reset(context):
@@ -193,12 +194,35 @@ async def scheduled_force_reset(context):
             if hasattr(cfg, 'set_order_locked'):
                 cfg.set_order_locked(t, False)
 
-        for t in cfg.get_active_tickers():
-            rev_state = cfg.get_reverse_state(t)
-            if rev_state.get("is_active"):
+        # 리버스 탈출 판정 (1일 1회): 현재 수익률이 −목표수익률(진입 때 이미 그보다 나았으면 본전) 이상이면 탈출,
+        # 아니면 리버스 일차 +1
+        msg_addons = ""
+        rev_tickers = [t for t in cfg.get_active_tickers() if cfg.get_reverse_state(t).get("is_active")]
+        holdings = {}
+        if rev_tickers:
+            try:
+                async with app_data['tx_lock']:
+                    _, holdings_snap = await asyncio.to_thread(app_data['broker'].get_account_balance)
+                holdings = holdings_snap if isinstance(holdings_snap, dict) else {}
+            except Exception as e:
+                logging.error(f"🚨 [리버스 탈출 판정] 잔고 조회 실패: {e}")
+        for t in rev_tickers:
+            h_data = holdings.get(t) or {}
+            actual_avg = float(h_data.get('avg') or 0.0)
+            try:
+                curr_p = float(await asyncio.to_thread(app_data['broker'].get_current_price, t) or 0.0)
+            except Exception:
+                curr_p = 0.0
+            exit_target = cfg.get_reverse_state(t).get("exit_target", 0.0)
+            should_exit, curr_ret, level = reverse_exit_check(exit_target, cfg.get_target_profit(t), curr_p, actual_avg)
+            if should_exit:
+                cfg.exit_reverse(t)
+                msg_addons += (f"\n🌤️ <b>[{t}] 리버스 탈출 (수익률 {curr_ret:.2f}% ≥ 기준 {level:.2f}%)</b>"
+                               f"\n▫️ 오늘부터 일반 V14로 주문합니다.")
+            else:
                 cfg.increment_reverse_day(t)
 
-        final_msg = f"🔓 <b>[{target_hour}:00] 시스템 일일 초기화 완료 (매매 잠금 해제 & 팩트 스캔)</b>"
+        final_msg = f"🔓 <b>[{target_hour}:00] 시스템 일일 초기화 완료 (매매 잠금 해제 & 팩트 스캔)</b>" + msg_addons
         await context.bot.send_message(chat_id=chat_id, text=final_msg, parse_mode='HTML')
 
     except Exception as e:
