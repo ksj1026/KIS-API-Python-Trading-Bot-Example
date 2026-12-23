@@ -441,25 +441,50 @@ class KoreaInvestmentBroker:
             pass
         return 0.0
 
+    def _last_closed_date(self):
+        """종가가 확정된 가장 최근 평일 (ET 기준, get_previous_close와 같은 16:00:30 컷오프). 휴장일은 따지지 않는다."""
+        now_est = datetime.datetime.now(pytz.timezone('America/New_York'))
+        day = now_est.date()
+        if now_est.time() <= datetime.time(16, 0, 30): day -= datetime.timedelta(days=1)
+        while day.weekday() >= 5: day -= datetime.timedelta(days=1)
+        return day
+
     def get_5day_ma(self, ticker):
+        """
+        확정된 최근 5거래일 종가 평균 (진행 중인 오늘 봉은 제외).
+        야후는 전일 종가가 비거나(NaN) 날짜가 통째로 빠질 때가 있고, mean()은 NaN을 말없이 건너뛰어
+        4일 평균을 돌려준다 (2026-12-22 SOXL: 41.74 대신 42.64). 5개가 온전할 때만 쓰고 아니면 KIS 일봉으로 계산한다.
+        """
+        cutoff_date = self._last_closed_date()
+
         try:
             stock = yf.Ticker(ticker)
-            hist = stock.history(period="10d", timeout=5) 
-            if len(hist) >= 5: return float(hist['Close'][-5:].mean())
+            hist = stock.history(period="10d", timeout=5)
+            days = [ts.date() for ts in hist.index]
+            closes = [float(c) for d, c in zip(days, hist['Close']) if d <= cutoff_date][-5:]
+            past_days = [d for d in days if d <= cutoff_date]
+            if len(closes) == 5 and past_days[-1] == cutoff_date and all(math.isfinite(c) and c > 0 for c in closes):
+                return sum(closes) / 5
+            logging.warning(f"⚠️ [{ticker}] 야후 일봉 누락 — 5일 평균을 KIS 일봉으로 계산합니다")
         except Exception as e:
-            pass
-            
+            logging.warning(f"⚠️ [{ticker}] 야후 5일 평균 조회 실패, KIS 일봉으로 계산합니다: {e}")
+
         try:
             excg_cd = self._get_exchange_code(ticker, target_api="PRICE")
             params = {"AUTH": "", "EXCD": excg_cd, "SYMB": ticker, "GUBN": "0", "BYMD": "", "MODP": "1"}
             res = self._call_api("HHDFS76240000", "/uapi/overseas-price/v1/quotations/dailyprice", "GET", params=params)
             if res.get('rt_cd') == '0':
                 output2 = res.get('output2', [])
-                if isinstance(output2, list) and len(output2) >= 5:
-                    closes = [float(x['clos']) for x in output2[:5]]
-                    return sum(closes) / len(closes)
+                if isinstance(output2, list):
+                    cutoff = cutoff_date.strftime("%Y%m%d")
+                    rows = [x for x in output2 if isinstance(x, dict) and len(str(x.get('xymd', ''))) == 8 and str(x['xymd']) <= cutoff]
+                    rows.sort(key=lambda x: str(x['xymd']), reverse=True)
+                    closes = [self._safe_float(x.get('clos')) for x in rows[:5]]
+                    if len(closes) == 5 and all(c > 0 for c in closes):
+                        return sum(closes) / 5
+            logging.warning(f"⚠️ [{ticker}] KIS 일봉으로도 5일 평균을 계산하지 못했습니다: {res.get('msg1', '')}")
         except Exception as e:
-            pass
+            logging.warning(f"⚠️ [{ticker}] KIS 5일 평균 조회 실패: {e}")
         return 0.0
 
     def get_1min_candles_df(self, ticker):
